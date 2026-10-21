@@ -16,8 +16,8 @@
 Every verification card publishes literal shell commands a reader is meant to
 copy and run. These tests check the published argv against the launchers that
 own it: GPU conversion topologies must decompose over the published world size,
-and an inference command must not carry a flag that belongs to the conversion
-launcher's namespace.
+an inference command must not carry a flag that belongs to the conversion
+launcher's namespace, and a published --load_dir must read what the same card writes.
 
 Uses only pytest, PyYAML and the standard library (no torch / megatron import) so it
 scans source files directly and runs anywhere, including without the GPU stack.
@@ -209,6 +209,34 @@ def test_published_card_commands_do_not_repeat_a_flag() -> None:
     assert not offenders, "published commands repeat a flag: " + "; ".join(offenders)
 
 
+def test_published_load_dirs_come_from_the_same_card() -> None:
+    producers = ("checkpoint.save", "dataset.dataloader_save", "--save_dir")
+    conversion_outputs = {"import": "--megatron-path", "export": "--hf-path"}
+    produced: dict[str, set[str]] = {}
+    loads: list[tuple[str, str, str]] = []
+    for leaf, tokens in _published_commands():
+        card = leaf.split("/", 1)[0]
+        is_conversion = len(tokens) > 1 and Path(tokens[0]).name == "convert.sh"
+        output_flag = conversion_outputs.get(tokens[1]) if is_conversion else None
+        for index, token in enumerate(tokens):
+            name, _, value = token.partition("=")
+            if not value and index + 1 < len(tokens):
+                value = tokens[index + 1]
+            if name in producers or name == output_flag:
+                produced.setdefault(card, set()).add(value.rstrip("/"))
+            if name == "--load_dir":
+                loads.append((leaf, card, value.rstrip("/")))
+    offenders = []
+    for leaf, card, path in loads:
+        parent, _, child = path.rpartition("/")
+        written = produced.get(card, set())
+        if path not in written and not (child.startswith("iter_") and parent in written):
+            offenders.append(f"{leaf}: --load_dir {path}")
+    assert not offenders, "published commands load a checkpoint no command in their card writes: " + "; ".join(
+        offenders
+    )
+
+
 def test_declared_options_follow_only_called_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
     helper = tmp_path / "src/megatron/bridge/arguments.py"
@@ -250,6 +278,16 @@ def test_declared_options_follow_only_called_helpers(tmp_path: Path, monkeypatch
             "test_published_card_commands_do_not_repeat_a_flag",
             "repeat a flag",
         ),
+        (
+            "./scripts/training/train.sh --mode sft --load_dir work/unproduced",
+            "test_published_load_dirs_come_from_the_same_card",
+            "--load_dir work/unproduced",
+        ),
+        (
+            "./scripts/training/train.sh --mode sft --load_dir=work/unproduced/iter_0000250",
+            "test_published_load_dirs_come_from_the_same_card",
+            "--load_dir work/unproduced/iter_0000250",
+        ),
     ],
 )
 def test_published_command_checks_reject_original_errors(
@@ -259,3 +297,15 @@ def test_published_command_checks_reject_original_errors(
     monkeypatch.setattr(module, "_published_commands", lambda: iter([("regression", shlex.split(command))]))
     with pytest.raises(AssertionError, match=message):
         getattr(module, check_name)()
+
+
+@pytest.mark.parametrize("load_dir", ["work/sft", "work/sft/iter_0000250"])
+def test_published_load_dirs_accept_a_save_dir_from_the_same_card(
+    load_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = [
+        ("card/items/sft/command", shlex.split("./scripts/training/train.sh --mode sft --save_dir work/sft")),
+        ("card/items/resume/command", shlex.split(f"./scripts/training/train.sh --mode sft --load_dir {load_dir}")),
+    ]
+    monkeypatch.setattr(sys.modules[__name__], "_published_commands", lambda: iter(commands))
+    test_published_load_dirs_come_from_the_same_card()
